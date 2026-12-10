@@ -1,33 +1,38 @@
-// RAUMKNOTEN 
-#include <WiFi.h>
-#include <HTTPClient.h>
+// RAUMKNOTEN fuer Arduino MKR WiFi 1010 (Bibliothek: WiFiNINA) - kein Webserver
+// - verbindet sich mit dem WLAN
+// - schickt alle 10 s Messwerte an die Zentrale (hier noch Testwerte)
+// - liest aus der Antwort die Sollwerte der Zentrale
 
-const char* ssid = "DEIN_WLAN_NAME";
-const char* password = "DEIN_PASSWORT";
+#include <SPI.h>
+#include <WiFiNINA.h>
 
-const int RAUM_ID = 1;                       
-const char* ZENTRALE_IP = "192.168.1.50";    //IP
+const char ssid[] = "DEIN_WLAN_NAME";
+const char pass[] = "DEIN_PASSWORT";
 
+// ---------- Pro Raum anpassen ----------
+const int RAUM_ID = 1;                       // 1, 2 oder 3
+const char ZENTRALE_IP[] = "192.168.1.50";   // IP der Zentrale
+
+// ---------- Sollwerte (werden von der Zentrale aktualisiert) ----------
 float sollTemp = 25.0;
 int sollCo2 = 800;
 int sollHum = 50;
 
-const unsigned long MELDE_INTERVALL = 10000; 
+const unsigned long MELDE_INTERVALL = 10000;  // 10 s
 unsigned long letzteMeldung = 0;
 
 void wlanVerbinden() {
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
   Serial.print("Verbinde");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
+  while (WiFi.begin(ssid, pass) != WL_CONNECTED) {
     Serial.print(".");
+    delay(3000);
   }
   Serial.println();
   Serial.print("Eigene IP: ");
   Serial.println(WiFi.localIP());
 }
 
+// Antwort der Zentrale: "25.0;800;50" -> in die drei Sollwerte zerlegen
 void sollwerteLesen(String antwort) {
   int p1 = antwort.indexOf(';');
   int p2 = antwort.indexOf(';', p1 + 1);
@@ -43,35 +48,74 @@ void sollwerteLesen(String antwort) {
 // Messwerte an die Zentrale schicken
 void meldungSenden(float temp, int co2, float hum) {
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("WLAN weg, versuche neu zu verbinden");
-    WiFi.reconnect();
+    Serial.println("WLAN weg, verbinde neu");
+    wlanVerbinden();
     return;
   }
 
-  String url = "http://" + String(ZENTRALE_IP) + "/api/meldung";
-  url += "?raum=" + String(RAUM_ID);
-  url += "&temp=" + String(temp, 1);
-  url += "&co2=" + String(co2);
-  url += "&hum=" + String(hum, 1);
-
-  HTTPClient http;
-  http.setTimeout(3000);   
-  http.begin(url);
-  int code = http.GET();  
-
-  if (code == 200) {
-    String antwort = http.getString();
-    Serial.println("Antwort der Zentrale: " + antwort);
-    sollwerteLesen(antwort);
-    Serial.printf("Sollwerte: %.1f C, %d ppm, %d %%\n", sollTemp, sollCo2, sollHum);
-  } else {
-    Serial.printf("Fehler bei der Meldung, Code: %d\n", code);
+  WiFiClient client;
+  if (!client.connect(ZENTRALE_IP, 80)) {
+    Serial.println("Zentrale nicht erreichbar");
+    return;
   }
-  http.end();
+
+  // Anfrage senden
+  String pfad = "/api/meldung?raum=" + String(RAUM_ID) +
+                "&temp=" + String(temp, 1) +
+                "&co2=" + String(co2) +
+                "&hum=" + String(hum, 1);
+
+  client.print("GET " + pfad + " HTTP/1.1\r\n");
+  client.print("Host: " + String(ZENTRALE_IP) + "\r\n");
+  client.print("Connection: close\r\n\r\n");
+
+  // Antwort komplett lesen (max. 3 s warten)
+  String antwort = "";
+  unsigned long start = millis();
+  while ((client.connected() || client.available()) && millis() - start < 3000) {
+    while (client.available()) {
+      antwort += (char)client.read();
+    }
+  }
+  client.stop();
+
+  // Statuszeile pruefen und Inhalt (Body) hinter der Leerzeile holen
+  if (!antwort.startsWith("HTTP/1.1 200")) {
+    Serial.println("Fehler bei der Meldung:");
+    Serial.println(antwort.substring(0, antwort.indexOf('\r')));
+    return;
+  }
+
+  int bodyStart = antwort.indexOf("\r\n\r\n");
+  if (bodyStart < 0) {
+    Serial.println("Keine Daten in der Antwort");
+    return;
+  }
+  String body = antwort.substring(bodyStart + 4);
+  body.trim();
+
+  Serial.println("Antwort der Zentrale: " + body);
+  sollwerteLesen(body);
+
+  Serial.print("Sollwerte: ");
+  Serial.print(sollTemp, 1);
+  Serial.print(" C, ");
+  Serial.print(sollCo2);
+  Serial.print(" ppm, ");
+  Serial.print(sollHum);
+  Serial.println(" %");
 }
 
 void setup() {
   Serial.begin(115200);
+  unsigned long t = millis();
+  while (!Serial && millis() - t < 3000) {}
+
+  if (WiFi.status() == WL_NO_MODULE) {
+    Serial.println("WiFi-Modul nicht gefunden!");
+    while (true) {}
+  }
+
   wlanVerbinden();
 }
 
@@ -79,6 +123,7 @@ void loop() {
   if (millis() - letzteMeldung >= MELDE_INTERVALL) {
     letzteMeldung = millis();
 
+    // Testwerte, spaeter kommen sie vom SCD40
     float temp = 22.0 + random(0, 50) / 10.0;   // 22.0 bis 26.9
     int co2 = 600 + random(0, 600);             // 600 bis 1199
     float hum = 40.0 + random(0, 200) / 10.0;   // 40.0 bis 59.9
@@ -86,3 +131,4 @@ void loop() {
     meldungSenden(temp, co2, hum);
   }
 }
+
