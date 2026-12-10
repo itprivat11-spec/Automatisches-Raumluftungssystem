@@ -1,66 +1,140 @@
-//Zentralle
-#include <WiFi.h>
-#include <WebServer.h>
+// ZENTRALE fuer Arduino MKR WiFi 1010 (Bibliothek: WiFiNINA)
+// - zeigt eine Webseite mit den Werten der Raeume
+// - speichert die Sollwerte (Benutzer stellt sie auf der Seite ein)
+// - nimmt Meldungen der Raumknoten an und antwortet mit den Sollwerten
+//
+// Das Arduino-WiFiNINA hat keine fertige WebServer-Klasse wie der ESP32.
+// Deshalb wird die Anfrage hier selbst gelesen und zerlegt.
 
-const char* ssid = "SFZ-Singen-Gast";
-const char* password = "SFZ_2021";
+#include <SPI.h>
+#include <WiFiNINA.h>
 
-WebServer server(80);
+const char ssid[] = "DEIN_WLAN_NAME";
+const char pass[] = "DEIN_PASSWORT";
 
+WiFiServer server(80);
+
+// ---------- Sollwerte ----------
 float sollTemp = 25.0;
 int sollCo2 = 800;
 int sollHum = 50;
 
+// ---------- Letzte Messwerte der Raeume (Index 1 bis 3) ----------
 struct RaumDaten {
   float temp;
   int co2;
   float hum;
-  unsigned long zuletzt;  
-  bool vorhanden;          
+  unsigned long zuletzt;
+  bool vorhanden;
 };
 RaumDaten raeume[4];
 
-void meldung() {
-  if (!server.hasArg("raum") || !server.hasArg("temp") ||
-      !server.hasArg("co2") || !server.hasArg("hum")) {
-    server.send(400, "text/plain", "Parameter fehlen");
+// ---------- Hilfsfunktionen ----------
+
+// Holt den Wert eines Parameters aus "raum=1&temp=23.4&..." (leer, wenn nicht vorhanden)
+String leseArg(const String& query, const String& name) {
+  String suche = name + "=";
+  int start = -1;
+  if (query.startsWith(suche)) {
+    start = 0;
+  } else {
+    int p = query.indexOf("&" + suche);
+    if (p >= 0) start = p + 1;
+  }
+  if (start < 0) return "";
+  start += suche.length();
+  int ende = query.indexOf('&', start);
+  if (ende < 0) ende = query.length();
+  return query.substring(start, ende);
+}
+
+// Antwort mit Text/HTML senden
+void sendeAntwort(WiFiClient& client, int code, const char* statusText,
+                  const char* typ, const String& inhalt) {
+  client.print("HTTP/1.1 ");
+  client.print(code);
+  client.print(" ");
+  client.println(statusText);
+  client.print("Content-Type: ");
+  client.println(typ);
+  client.println("Connection: close");
+  client.println();
+  client.print(inhalt);
+}
+
+// Browser zurueck zur Startseite schicken
+void sendeUmleitung(WiFiClient& client) {
+  client.println("HTTP/1.1 303 See Other");
+  client.println("Location: /");
+  client.println("Connection: close");
+  client.println();
+}
+
+// ---------- /api/meldung?raum=1&temp=23.4&co2=850&hum=48.1 ----------
+void meldung(WiFiClient& client, const String& query) {
+  String sRaum = leseArg(query, "raum");
+  String sTemp = leseArg(query, "temp");
+  String sCo2 = leseArg(query, "co2");
+  String sHum = leseArg(query, "hum");
+
+  if (sRaum == "" || sTemp == "" || sCo2 == "" || sHum == "") {
+    sendeAntwort(client, 400, "Bad Request", "text/plain", "Parameter fehlen");
     return;
   }
 
-  int raum = server.arg("raum").toInt();
+  int raum = sRaum.toInt();
   if (raum < 1 || raum > 3) {
-    server.send(400, "text/plain", "Raum ungueltig");
+    sendeAntwort(client, 400, "Bad Request", "text/plain", "Raum ungueltig");
     return;
   }
 
-  raeume[raum].temp = server.arg("temp").toFloat();
-  raeume[raum].co2 = server.arg("co2").toInt();
-  raeume[raum].hum = server.arg("hum").toFloat();
+  raeume[raum].temp = sTemp.toFloat();
+  raeume[raum].co2 = sCo2.toInt();
+  raeume[raum].hum = sHum.toFloat();
   raeume[raum].zuletzt = millis();
   raeume[raum].vorhanden = true;
 
-  Serial.printf("Raum %d: %.1f C, %d ppm, %.1f %%\n",
-                raum, raeume[raum].temp, raeume[raum].co2, raeume[raum].hum);
+  Serial.print("Raum ");
+  Serial.print(raum);
+  Serial.print(": ");
+  Serial.print(raeume[raum].temp, 1);
+  Serial.print(" C, ");
+  Serial.print(raeume[raum].co2);
+  Serial.print(" ppm, ");
+  Serial.print(raeume[raum].hum, 1);
+  Serial.println(" %");
 
+  // Antwort = Sollwerte als Text "25.0;800;50"
   String antwort = String(sollTemp, 1) + ";" + String(sollCo2) + ";" + String(sollHum);
-  server.send(200, "text/plain", antwort);
+  sendeAntwort(client, 200, "OK", "text/plain", antwort);
 }
 
-void sollSetzen() {
-  if (server.hasArg("temp")) sollTemp = constrain(server.arg("temp").toFloat(), 15.0, 30.0);
-  if (server.hasArg("co2"))  sollCo2  = constrain(server.arg("co2").toInt(), 400, 2000);
-  if (server.hasArg("hum"))  sollHum  = constrain(server.arg("hum").toInt(), 20, 80);
+// ---------- /soll?temp=25&co2=800&hum=50 ----------
+void sollSetzen(WiFiClient& client, const String& query) {
+  String sTemp = leseArg(query, "temp");
+  String sCo2 = leseArg(query, "co2");
+  String sHum = leseArg(query, "hum");
 
-  Serial.printf("Neue Sollwerte: %.1f C, %d ppm, %d %%\n", sollTemp, sollCo2, sollHum);
+  if (sTemp != "") sollTemp = constrain(sTemp.toFloat(), 15.0, 30.0);
+  if (sCo2 != "")  sollCo2 = constrain(sCo2.toInt(), 400, 2000);
+  if (sHum != "")  sollHum = constrain(sHum.toInt(), 20, 80);
 
-  server.sendHeader("Location", "/"); 
-  server.send(303);
+  Serial.print("Neue Sollwerte: ");
+  Serial.print(sollTemp, 1);
+  Serial.print(" C, ");
+  Serial.print(sollCo2);
+  Serial.print(" ppm, ");
+  Serial.print(sollHum);
+  Serial.println(" %");
+
+  sendeUmleitung(client);
 }
 
-void startseite() {
+// ---------- Startseite ----------
+void startseite(WiFiClient& client) {
   String html = "<!DOCTYPE html><html><head>";
   html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-  html += "<meta http-equiv='refresh' content='10'>";   // alle 10 s neu laden
+  html += "<meta http-equiv='refresh' content='10'>";
   html += "<title>Raumluft</title></head><body style='font-family:sans-serif'>";
   html += "<h1>Raumluft</h1>";
 
@@ -84,32 +158,80 @@ void startseite() {
   html += "<button type='submit'>Speichern</button>";
   html += "</form></body></html>";
 
-  server.send(200, "text/html", html);
+  sendeAntwort(client, 200, "OK", "text/html", html);
 }
 
 void setup() {
   Serial.begin(115200);
+  unsigned long t = millis();
+  while (!Serial && millis() - t < 3000) {}   // max. 3 s auf den Monitor warten
 
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
+  if (WiFi.status() == WL_NO_MODULE) {
+    Serial.println("WiFi-Modul nicht gefunden!");
+    while (true) {}
+  }
+
   Serial.print("Verbinde");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
+  while (WiFi.begin(ssid, pass) != WL_CONNECTED) {
     Serial.print(".");
+    delay(3000);
   }
   Serial.println();
   Serial.print("IP der Zentrale: ");
   Serial.println(WiFi.localIP());   // diese IP kommt in den Raumknoten-Code
 
-  server.on("/", startseite);
-  server.on("/soll", sollSetzen);
-  server.on("/api/meldung", meldung);
   server.begin();
 }
 
 void loop() {
-  server.handleClient();
-}
-void loop() {
-  server.handleClient();
+  WiFiClient client = server.available();
+  if (!client) return;
+
+  unsigned long start = millis();
+
+  // 1. Anfragezeile lesen, z. B. "GET /soll?temp=25 HTTP/1.1"
+  String zeile = "";
+  while (client.connected() && millis() - start < 2000) {
+    if (client.available()) {
+      char c = client.read();
+      if (c == '\n') break;
+      if (c != '\r') zeile += c;
+    }
+  }
+
+  // 2. Restliche Kopfzeilen lesen und verwerfen (bis zur leeren Zeile)
+  String kopf = "";
+  while (client.connected() && millis() - start < 2000) {
+    if (client.available()) {
+      char c = client.read();
+      if (c == '\n') {
+        if (kopf.length() == 0) break;
+        kopf = "";
+      } else if (c != '\r') {
+        kopf += c;
+      }
+    }
+  }
+
+  // 3. Adresse und Parameter aus der Anfragezeile holen
+  int p1 = zeile.indexOf(' ');
+  int p2 = zeile.indexOf(' ', p1 + 1);
+  String url = (p1 >= 0 && p2 > p1) ? zeile.substring(p1 + 1, p2) : "/";
+  int q = url.indexOf('?');
+  String pfad = (q < 0) ? url : url.substring(0, q);
+  String query = (q < 0) ? "" : url.substring(q + 1);
+
+  // 4. Passende Funktion aufrufen
+  if (pfad == "/") {
+    startseite(client);
+  } else if (pfad == "/soll") {
+    sollSetzen(client, query);
+  } else if (pfad == "/api/meldung") {
+    meldung(client, query);
+  } else {
+    sendeAntwort(client, 404, "Not Found", "text/plain", "Nicht gefunden");
+  }
+
+  delay(1);
+  client.stop();
 }
