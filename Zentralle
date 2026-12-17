@@ -235,3 +235,478 @@ void loop() {
   delay(1);
   client.stop();
 }
+
+
+
+
+
+
+//neu zentrale 
+
+
+
+
+
+
+
+
+
+#include <SPI.h>
+#include <WiFiNINA.h>
+
+const char ssid[] = "DEIN_WLAN_NAME";
+const char pass[] = "DEIN_PASSWORT";
+
+WiFiServer server(80);
+
+// ---------- Sollwerte ----------
+float sollTemp = 25.0;
+int sollCo2 = 800;
+int sollHum = 50;
+
+// ---------- Letzte Messwerte der Raeume ----------
+struct RaumDaten {
+  float temp;
+  int co2;
+  float hum;
+  unsigned long zuletzt;
+  bool vorhanden;
+};
+
+RaumDaten raeume[4];
+
+// ---------- Hilfsfunktionen ----------
+
+// Holt einen Parameter aus der URL
+String leseArg(const String& query, const String& name) {
+  String suche = name + "=";
+  int start = -1;
+
+  if (query.startsWith(suche)) {
+    start = 0;
+  } else {
+    int p = query.indexOf("&" + suche);
+    if (p >= 0) start = p + 1;
+  }
+
+  if (start < 0) return "";
+
+  start += suche.length();
+
+  int ende = query.indexOf('&', start);
+  if (ende < 0) ende = query.length();
+
+  return query.substring(start, ende);
+}
+
+// ---------- HTTP-Antwort senden ----------
+void sendeAntwort(
+  WiFiClient& client,
+  int code,
+  const char* statusText,
+  const char* typ,
+  const String& inhalt
+) {
+  client.print("HTTP/1.1 ");
+  client.print(code);
+  client.print(" ");
+  client.println(statusText);
+
+  client.print("Content-Type: ");
+  client.println(typ);
+
+  client.println("Connection: close");
+  client.println();
+
+  client.print(inhalt);
+}
+
+// ---------- Zur Startseite umleiten ----------
+void sendeUmleitung(WiFiClient& client) {
+  client.println("HTTP/1.1 303 See Other");
+  client.println("Location: /");
+  client.println("Connection: close");
+  client.println();
+}
+
+// ---------- Meldung vom Raumknoten ----------
+// /api/meldung?raum=1&temp=23.4&co2=850&hum=48.1
+
+void meldung(WiFiClient& client, const String& query) {
+  String sRaum = leseArg(query, "raum");
+  String sTemp = leseArg(query, "temp");
+  String sCo2 = leseArg(query, "co2");
+  String sHum = leseArg(query, "hum");
+
+  if (sRaum == "" || sTemp == "" ||
+      sCo2 == "" || sHum == "") {
+
+    sendeAntwort(
+      client, 400, "Bad Request",
+      "text/plain", "Parameter fehlen"
+    );
+    return;
+  }
+
+  int raum = sRaum.toInt();
+
+  if (raum < 1 || raum > 3) {
+    sendeAntwort(
+      client, 400, "Bad Request",
+      "text/plain", "Raum ungueltig"
+    );
+    return;
+  }
+
+  // Messwerte speichern
+  raeume[raum].temp = sTemp.toFloat();
+  raeume[raum].co2 = sCo2.toInt();
+  raeume[raum].hum = sHum.toFloat();
+
+  raeume[raum].zuletzt = millis();
+  raeume[raum].vorhanden = true;
+
+  // Messwerte im seriellen Monitor anzeigen
+  Serial.print("Raum ");
+  Serial.print(raum);
+  Serial.print(": ");
+
+  Serial.print(raeume[raum].temp, 1);
+  Serial.print(" C, ");
+
+  Serial.print(raeume[raum].co2);
+  Serial.print(" ppm, ");
+
+  Serial.print(raeume[raum].hum, 1);
+  Serial.println(" %");
+
+  // Sollwerte an Raumknoten zurücksenden
+  String antwort =
+    String(sollTemp, 1) + ";" +
+    String(sollCo2) + ";" +
+    String(sollHum);
+
+  sendeAntwort(
+    client, 200, "OK",
+    "text/plain", antwort
+  );
+}
+
+// ---------- Sollwerte ändern ----------
+// /soll?temp=25&co2=800&hum=50
+
+void sollSetzen(WiFiClient& client, const String& query) {
+  String sTemp = leseArg(query, "temp");
+  String sCo2 = leseArg(query, "co2");
+  String sHum = leseArg(query, "hum");
+
+  if (sTemp != "") {
+    sollTemp = constrain(sTemp.toFloat(), 15.0, 30.0);
+  }
+
+  if (sCo2 != "") {
+    sollCo2 = constrain(sCo2.toInt(), 400, 2000);
+  }
+
+  if (sHum != "") {
+    sollHum = constrain(sHum.toInt(), 20, 80);
+  }
+
+  Serial.println("Neue Sollwerte:");
+
+  Serial.print("Temperatur: ");
+  Serial.println(sollTemp, 1);
+
+  Serial.print("CO2: ");
+  Serial.println(sollCo2);
+
+  Serial.print("Luftfeuchtigkeit: ");
+  Serial.println(sollHum);
+
+  sendeUmleitung(client);
+}
+
+// ---------- Messwerte als JSON senden ----------
+// Wird von der Webseite alle 2 Sekunden aufgerufen.
+
+void messwerteSenden(WiFiClient& client) {
+  String json = "{";
+
+  for (int i = 1; i <= 3; i++) {
+    json += "\"raum" + String(i) + "\":{";
+
+    bool online =
+      raeume[i].vorhanden &&
+      (millis() - raeume[i].zuletzt < 30000);
+
+    json += "\"online\":";
+    json += (online ? "true" : "false");
+
+    if (online) {
+      json += ",\"temp\":" + String(raeume[i].temp, 1);
+      json += ",\"co2\":" + String(raeume[i].co2);
+      json += ",\"hum\":" + String(raeume[i].hum, 1);
+    }
+
+    json += "}";
+
+    if (i < 3) {
+      json += ",";
+    }
+  }
+
+  json += "}";
+
+  sendeAntwort(
+    client, 200, "OK",
+    "application/json", json
+  );
+}
+
+// ---------- Startseite ----------
+void startseite(WiFiClient& client) {
+  String html = "<!DOCTYPE html><html><head>";
+
+  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+  html += "<title>Raumluft</title>";
+
+  html += "</head><body style='font-family:sans-serif'>";
+
+  html += "<h1>Raumluft</h1>";
+
+  // Räume anzeigen
+  for (int i = 1; i <= 3; i++) {
+    html += "<h3>Raum " + String(i) + "</h3>";
+
+    html += "<p id='raum" + String(i) + "'>";
+    html += "Warte auf Daten...";
+    html += "</p>";
+  }
+
+  // Sollwerte
+  html += "<h2>Sollwerte</h2>";
+
+  html += "<form action='/soll' method='get'>";
+
+  html += "Temperatur: ";
+  html += "<input type='number' step='0.5' name='temp' value='";
+  html += String(sollTemp, 1);
+  html += "'> &deg;C<br>";
+
+  html += "CO2: ";
+  html += "<input type='number' name='co2' value='";
+  html += String(sollCo2);
+  html += "'> ppm<br>";
+
+  html += "Feuchte: ";
+  html += "<input type='number' name='hum' value='";
+  html += String(sollHum);
+  html += "'> %<br>";
+
+  html += "<button type='submit'>Speichern</button>";
+
+  html += "</form>";
+
+  // JavaScript für automatische Aktualisierung
+  html += R"rawliteral(
+
+<script>
+
+async function aktualisieren() {
+
+  try {
+
+    const antwort = await fetch('/api/werte');
+    const daten = await antwort.json();
+
+    for (let i = 1; i <= 3; i++) {
+
+      const raum = daten['raum' + i];
+
+      const anzeige =
+        document.getElementById('raum' + i);
+
+      if (raum.online) {
+
+        anzeige.innerHTML =
+          raum.temp + ' &deg;C, ' +
+          raum.co2 + ' ppm, ' +
+          raum.hum + ' %';
+
+      } else {
+
+        anzeige.innerText = 'Offline';
+
+      }
+    }
+
+  } catch (fehler) {
+
+    console.log(
+      'Aktualisierung fehlgeschlagen:',
+      fehler
+    );
+
+  }
+}
+
+// Sofort beim Öffnen aktualisieren
+aktualisieren();
+
+// Danach alle 2 Sekunden
+setInterval(aktualisieren, 2000);
+
+</script>
+
+)rawliteral";
+
+  html += "</body></html>";
+
+  sendeAntwort(
+    client, 200, "OK",
+    "text/html", html
+  );
+}
+
+// ---------- SETUP ----------
+void setup() {
+  Serial.begin(115200);
+
+  unsigned long t = millis();
+
+  while (!Serial && millis() - t < 3000) {
+  }
+
+  // WLAN-Modul überprüfen
+  if (WiFi.status() == WL_NO_MODULE) {
+    Serial.println("WiFi-Modul nicht gefunden!");
+
+    while (true) {
+    }
+  }
+
+  // WLAN verbinden
+  Serial.print("Verbinde mit WLAN");
+
+  while (WiFi.begin(ssid, pass) != WL_CONNECTED) {
+    Serial.print(".");
+    delay(3000);
+  }
+
+  Serial.println();
+  Serial.println("WLAN verbunden!");
+
+  Serial.print("IP der Zentrale: ");
+  Serial.println(WiFi.localIP());
+
+  // Server starten
+  server.begin();
+
+  Serial.println("Webserver gestartet!");
+}
+
+// ---------- LOOP ----------
+void loop() {
+
+  WiFiClient client = server.available();
+
+  if (!client) {
+    return;
+  }
+
+  unsigned long start = millis();
+
+  // 1. Anfragezeile lesen
+  String zeile = "";
+
+  while (client.connected() && millis() - start < 2000) {
+
+    if (client.available()) {
+
+      char c = client.read();
+
+      if (c == '\n') {
+        break;
+      }
+
+      if (c != '\r') {
+        zeile += c;
+      }
+    }
+  }
+
+  // 2. Restliche Kopfzeilen lesen
+  String kopf = "";
+
+  while (client.connected() && millis() - start < 2000) {
+
+    if (client.available()) {
+
+      char c = client.read();
+
+      if (c == '\n') {
+
+        if (kopf.length() == 0) {
+          break;
+        }
+
+        kopf = "";
+
+      } else if (c != '\r') {
+
+        kopf += c;
+
+      }
+    }
+  }
+
+  // 3. URL zerlegen
+  int p1 = zeile.indexOf(' ');
+  int p2 = zeile.indexOf(' ', p1 + 1);
+
+  String url =
+    (p1 >= 0 && p2 > p1)
+    ? zeile.substring(p1 + 1, p2)
+    : "/";
+
+  int q = url.indexOf('?');
+
+  String pfad =
+    (q < 0)
+    ? url
+    : url.substring(0, q);
+
+  String query =
+    (q < 0)
+    ? ""
+    : url.substring(q + 1);
+
+  // 4. Passende Funktion aufrufen
+  if (pfad == "/") {
+
+    startseite(client);
+
+  } else if (pfad == "/soll") {
+
+    sollSetzen(client, query);
+
+  } else if (pfad == "/api/meldung") {
+
+    meldung(client, query);
+
+  } else if (pfad == "/api/werte") {
+
+    messwerteSenden(client);
+
+  } else {
+
+    sendeAntwort(
+      client, 404, "Not Found",
+      "text/plain", "Nicht gefunden"
+    );
+
+  }
+
+  delay(1);
+  client.stop();
+}
