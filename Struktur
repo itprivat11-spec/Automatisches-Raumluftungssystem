@@ -1,13 +1,16 @@
         Handy / PC (Browser)
                ▲ │
                │ ▼      Sollwerte einstellen, Werte ansehen
-        ┌──────────────┐
-        │ ESP32 Zentrale│  Webserver + Regelung
-        └──────────────┘
-          ▲│     ▲│     ▲│          alles über WLAN (Router)
-          │▼     │▼     │▼
-     ┌────────┐ ┌────────┐ ┌────────┐
-     │ Raum 1 │ │ Raum 2 │ │ Raum 3 │   je ein ESP32
-     └────────┘ └────────┘ └────────┘
-      │      │    │      │    │      │
-   Sensor  Servo Sensor Servo Sensor Servo
+     ┌─────────────────────────┐
+     │ Arduino MKR WiFi 1010   │  Webserver, speichert Sollwerte
+     │        Zentrale         │  und letzte Messwerte
+     └─────────────────────────┘
+          ▲│        ▲│        ▲│       alles über WLAN (Router)
+          │▼        │▼        │▼
+     ┌──────────┐ ┌──────────┐ ┌──────────┐
+     │  Raum 1  │ │  Raum 2  │ │  Raum 3  │   je ein Arduino
+     │ MKR 1010 │ │ MKR 1010 │ │ MKR 1010 │   MKR WiFi 1010
+     │ (regelt) │ │ (regelt) │ │ (regelt) │
+     └──────────┘ └──────────┘ └──────────┘
+      │        │   │        │   │        │
+   SCD40   Servo  SCD40   Servo  SCD40   Servo
